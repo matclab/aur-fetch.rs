@@ -8,6 +8,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use crossbeam::channel;
 use url::Url;
@@ -41,7 +44,34 @@ pub struct Fetch {
     pub git_flags: Vec<String>,
     /// The AUR URL.
     pub aur_url: Url,
+    /// Maximum number of packages to download concurrently.
+    ///
+    /// Defaults to 20. Lowering this is the main lever for avoiding AUR rate
+    /// limiting. A value of 0 is treated as 1.
+    pub parallel: usize,
+    /// Minimum delay between starting two consecutive downloads.
+    ///
+    /// This is a global throttle: regardless of how many workers are running,
+    /// download *starts* are spaced at least this far apart. `None` (the
+    /// default) disables throttling.
+    pub download_delay: Option<Duration>,
+    /// How many times to retry a download that failed with a transient
+    /// network error (connection closed/reset, timeouts, 5xx/429, ...).
+    ///
+    /// Defaults to 0 (no retries, original behaviour).
+    pub max_retries: usize,
+    /// Base delay used for exponential backoff between retries.
+    ///
+    /// Attempt `n` waits `retry_delay * 2^n`, capped at 30s. Defaults to 2s.
+    pub retry_delay: Duration,
 }
+
+/// Default maximum number of concurrent downloads.
+const DEFAULT_PARALLEL: usize = 20;
+/// Default base delay for retry backoff.
+const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Upper bound on a single backoff sleep.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 fn command_err(cmd: &Command, stderr: Option<String>) -> Error {
     Error::CommandFailed(CommandFailed {
@@ -53,6 +83,76 @@ fn command_err(cmd: &Command, stderr: Option<String>) -> Error {
             .collect(),
         stderr,
     })
+}
+
+/// Exponential backoff: `base * 2^attempt`, clamped to [`MAX_RETRY_DELAY`].
+fn backoff_delay(base: Duration, attempt: usize) -> Duration {
+    let factor = 1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX);
+    base.checked_mul(factor)
+        .unwrap_or(MAX_RETRY_DELAY)
+        .min(MAX_RETRY_DELAY)
+}
+
+/// Heuristically decide whether a failed git download is worth retrying.
+///
+/// Only command failures whose stderr looks like a transient network problem
+/// (connection closed/reset, DNS, timeouts, 5xx/429, ...) are retried. Genuine
+/// errors (missing package, auth, local IO) fail immediately.
+fn is_transient_error(e: &Error) -> bool {
+    let stderr = match e {
+        Error::CommandFailed(c) => match &c.stderr {
+            Some(s) => s,
+            None => return false,
+        },
+        Error::Io(_) => return false,
+    };
+
+    let s = stderr.to_ascii_lowercase();
+
+    const TRANSIENT: &[&str] = &[
+        "could not resolve host",
+        "couldn't resolve host",
+        "connection closed",
+        "connection reset",
+        "connection timed out",
+        "connection refused",
+        "could not connect",
+        "couldn't connect",
+        "failed to connect",
+        "unable to connect",
+        "unable to access",
+        "early eof",
+        "rpc failed",
+        "remote end hung up",
+        "operation timed out",
+        "timed out",
+        "timeout",
+        "gnutls_handshake",
+        "gnutls recv error",
+        "ssl_read",
+        "ssl_write",
+        "tls connection",
+        "tls packet",
+        "http 429",
+        "error 429",
+        "too many requests",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "500 internal server",
+        "502 bad gateway",
+        "503 service",
+        "504 gateway",
+        "temporary failure",
+        "transfer closed",
+        "remote end closed",
+        "broken pipe",
+        "network is unreachable",
+        "no route to host",
+    ];
+
+    TRANSIENT.iter().any(|p| s.contains(p))
 }
 
 impl Fetch {
@@ -67,6 +167,10 @@ impl Fetch {
             git: "git".into(),
             git_flags: Vec::new(),
             aur_url: "https://aur.archlinux.org".parse().unwrap(),
+            parallel: DEFAULT_PARALLEL,
+            download_delay: None,
+            max_retries: 0,
+            retry_delay: DEFAULT_RETRY_DELAY,
         })
     }
 
@@ -83,6 +187,10 @@ impl Fetch {
             git: "git".into(),
             git_flags: Vec::new(),
             aur_url: "https://aur.archlinux.org".parse().unwrap(),
+            parallel: DEFAULT_PARALLEL,
+            download_delay: None,
+            max_retries: 0,
+            retry_delay: DEFAULT_RETRY_DELAY,
         }
     }
 
@@ -98,6 +206,10 @@ impl Fetch {
             git: "git".into(),
             git_flags: Vec::new(),
             aur_url: "https://aur.archlinux.org".parse().unwrap(),
+            parallel: DEFAULT_PARALLEL,
+            download_delay: None,
+            max_retries: 0,
+            retry_delay: DEFAULT_RETRY_DELAY,
         }
     }
 
@@ -155,7 +267,10 @@ impl Fetch {
         let (fetched_send, fetched_rec) = channel::bounded(32);
         let f = &f;
         let stop = &AtomicBool::new(false);
+        let gate = &Mutex::new(Instant::now());
         let mut fetched = Vec::with_capacity(repos.len());
+
+        let parallel = self.parallel.max(1).min(repos.len());
 
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -166,7 +281,7 @@ impl Fetch {
                 }
             });
 
-            for _ in 0..20.min(repos.len()) {
+            for _ in 0..parallel {
                 let fetched_send = fetched_send.clone();
                 let pkg_rec = pkg_rec.clone();
                 scope.spawn(move || {
@@ -174,7 +289,8 @@ impl Fetch {
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        match self.download_pkg(&repo.url, &repo.name) {
+                        self.rate_limit(gate);
+                        match self.download_pkg_retry(&repo.url, &repo.name, stop) {
                             Ok((fetched, out)) => {
                                 let _ = fetched_send.send(Ok((repo.name.clone(), fetched, out)));
                             }
@@ -205,6 +321,67 @@ impl Fetch {
 
             Ok(fetched)
         })
+    }
+
+    /// Global rate limiter: blocks until at least `download_delay` has elapsed
+    /// since the previous download was allowed to start. Shared across all
+    /// worker threads via `gate`.
+    fn rate_limit(&self, gate: &Mutex<Instant>) {
+        let delay = match self.download_delay {
+            Some(d) if !d.is_zero() => d,
+            _ => return,
+        };
+
+        let sleep_until = {
+            let mut next = gate.lock().unwrap();
+            let now = Instant::now();
+            let at = (*next).max(now);
+            *next = at + delay;
+            at
+        };
+
+        let now = Instant::now();
+        if sleep_until > now {
+            sleep(sleep_until - now);
+        }
+    }
+
+    /// Download a package, retrying on transient network failures with
+    /// exponential backoff. Non-transient errors fail immediately.
+    fn download_pkg_retry<S: AsRef<str>>(
+        &self,
+        url: &Url,
+        dir: S,
+        stop: &AtomicBool,
+    ) -> Result<(bool, Vec<u8>)> {
+        let dir = dir.as_ref();
+        let mut attempt = 0usize;
+
+        loop {
+            match self.download_pkg(url, dir) {
+                Ok(ok) => return Ok(ok),
+                Err(e) => {
+                    if attempt >= self.max_retries
+                        || !is_transient_error(&e)
+                        || stop.load(Ordering::Acquire)
+                    {
+                        return Err(e);
+                    }
+
+                    let backoff = backoff_delay(self.retry_delay, attempt);
+                    log::warn!(
+                        "download of {} failed (attempt {}/{}), retrying in {:?}: {}",
+                        dir,
+                        attempt + 1,
+                        self.max_retries + 1,
+                        backoff,
+                        e
+                    );
+                    sleep(backoff);
+                    attempt += 1;
+                }
+            }
+        }
     }
 
     fn download_pkg<S: AsRef<str>>(&self, url: &Url, dir: S) -> Result<(bool, Vec<u8>)> {
